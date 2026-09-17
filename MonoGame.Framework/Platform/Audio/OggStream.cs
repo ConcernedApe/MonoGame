@@ -7,6 +7,7 @@
 // No other license is intended or required.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -19,8 +20,8 @@ namespace Microsoft.Xna.Framework.Audio
     internal class OggStream : IDisposable
     {
         const int DefaultBufferCount = 3;
+        const int StreamLockTimeoutMilliseconds = 250;
 
-        internal readonly object stopMutex = new object();
         internal readonly object prepareMutex = new object();
 
         internal readonly int alSourceId;
@@ -31,6 +32,7 @@ namespace Microsoft.Xna.Framework.Audio
         internal VorbisReader Reader { get; private set; }
         internal bool Ready { get; private set; }
         internal bool Preparing { get; private set; }
+        internal bool PendingFinish { get; set; }
 
         public Action FinishedAction { get; private set; }
         public int BufferCount { get; private set; }
@@ -56,13 +58,13 @@ namespace Microsoft.Xna.Framework.Audio
 
         public void Prepare()
         {
-            if (Preparing) return;
-
-            var state = AL.GetSourceState(alSourceId);
-            ALHelper.CheckError("Failed to get source state.");
-
-            lock (stopMutex)
+            lock (prepareMutex)
             {
+                if (Preparing) return;
+
+                var state = AL.GetSourceState(alSourceId);
+                ALHelper.CheckError("Failed to get source state.");
+
                 switch (state)
                 {
                     case ALSourceState.Playing:
@@ -70,46 +72,54 @@ namespace Microsoft.Xna.Framework.Audio
                         return;
 
                     case ALSourceState.Stopped:
-                        lock (prepareMutex)
-                        {
-                            Close();
-                            Empty();
-                        }
+                        Close();
+                        Empty();
                         break;
                 }
 
                 if (!Ready)
                 {
-                    lock (prepareMutex)
-                    {
-                        Preparing = true;
-                        Open(precache: true);
-                    }
+                    Preparing = true;
+                    Open(precache: true);
                 }
             }
         }
 
         public void Play()
         {
-            var state = AL.GetSourceState(alSourceId);
-            ALHelper.CheckError("Failed to get source state.");
-
-            switch (state)
+            lock (prepareMutex)
             {
-                case ALSourceState.Playing: return;
-                case ALSourceState.Paused:
-                    Resume();
-                    return;
+                var state = AL.GetSourceState(alSourceId);
+                ALHelper.CheckError("Failed to get source state.");
+
+                switch (state)
+                {
+                    case ALSourceState.Playing: return;
+                    case ALSourceState.Paused:
+                        OggStreamer.Instance.AddStream(this);
+                        AL.SourcePlay(alSourceId);
+                        ALHelper.CheckError("Failed to play source.");
+                        return;
+
+                    case ALSourceState.Stopped:
+                        Close();
+                        Empty();
+                        break;
+                }
+
+                if (!Ready)
+                {
+                    Preparing = true;
+                    Open(precache: true);
+                }
+
+                AL.SourcePlay(alSourceId);
+                ALHelper.CheckError("Failed to play source.");
+
+                Preparing = false;
+
+                OggStreamer.Instance.AddStream(this);
             }
-
-            Prepare();
-
-            AL.SourcePlay(alSourceId);
-            ALHelper.CheckError("Failed to play source.");
-
-            Preparing = false;
-
-            OggStreamer.Instance.AddStream(this);
         }
 
         public void Pause()
@@ -138,23 +148,32 @@ namespace Microsoft.Xna.Framework.Audio
 
         public void Stop()
         {
+            OggStreamer.Instance.RemoveStream(this);
+
             var state = AL.GetSourceState(alSourceId);
             ALHelper.CheckError("Failed to get source state.");
             if (state == ALSourceState.Playing || state == ALSourceState.Paused)
                 StopPlayback();
 
-            lock (stopMutex)
+            if (!Monitor.TryEnter(prepareMutex, StreamLockTimeoutMilliseconds))
             {
-                OggStreamer.Instance.RemoveStream(this);
-
-                lock (prepareMutex)
-                {
-                    if (state != ALSourceState.Initial)
-                        Empty(); // force the queued buffers to be unqueued to avoid issues on Mac
-                }
+                Preparing = false;
+                return;
             }
-            AL.Source(alSourceId, ALSourcei.Buffer, 0);
-            ALHelper.CheckError("Failed to free source from buffers.");
+
+            try
+            {
+                if (state != ALSourceState.Initial)
+                    Empty(); // force the queued buffers to be unqueued to avoid issues on Mac
+
+                AL.Source(alSourceId, ALSourcei.Buffer, 0);
+                ALHelper.CheckError("Failed to free source from buffers.");
+                Preparing = false;
+            }
+            finally
+            {
+                Monitor.Exit(prepareMutex);
+            }
         }
 
         public void SeekToPosition(TimeSpan pos)
@@ -192,19 +211,26 @@ namespace Microsoft.Xna.Framework.Audio
 
         public void Dispose()
         {
+            OggStreamer.Instance.RemoveStream(this);
+
             var state = AL.GetSourceState(alSourceId);
             ALHelper.CheckError("Failed to get the source state.");
             if (state == ALSourceState.Playing || state == ALSourceState.Paused)
                 StopPlayback();
 
-            lock (prepareMutex)
-            {
-                OggStreamer.Instance.RemoveStream(this);
+            if (!Monitor.TryEnter(prepareMutex, StreamLockTimeoutMilliseconds))
+                return;
 
+            try
+            {
                 if (state != ALSourceState.Initial)
                     Empty();
 
                 Close();
+            }
+            finally
+            {
+                Monitor.Exit(prepareMutex);
             }
 
             OpenALSoundController.Instance.RecycleSource(alSourceId);
@@ -263,6 +289,7 @@ namespace Microsoft.Xna.Framework.Audio
         internal void Open(bool precache = false)
         {
             Reader = new VorbisReader(oggFileName);
+            PendingFinish = false;
 
             if (precache)
             {
@@ -292,22 +319,17 @@ namespace Microsoft.Xna.Framework.Audio
 
         const float DefaultUpdateRate = 10;
         const int DefaultBufferSize = 44100;
+        const int MaxLoopRestartsPerBuffer = 64;
 
         static readonly object singletonMutex = new object();
 
         readonly object iterationMutex = new object();
-        readonly object readMutex = new object();
-
-        readonly float[] readSampleBuffer;
-        readonly short[] castBuffer;
 
         readonly HashSet<OggStream> streams = new HashSet<OggStream>();
         readonly List<OggStream> threadLocalStreams = new List<OggStream>();
 
         readonly Thread underlyingThread;
         volatile bool cancelled;
-
-        bool pendingFinish;
 
         public float UpdateRate { get; private set; }
         public int BufferSize { get; private set; }
@@ -331,8 +353,6 @@ namespace Microsoft.Xna.Framework.Audio
         {
             UpdateRate = updateRate;
             BufferSize = bufferSize;
-            pendingFinish = false;
-
             lock (singletonMutex)
             {
                 if (instance != null)
@@ -347,8 +367,6 @@ namespace Microsoft.Xna.Framework.Audio
                 underlyingThread.Start();
             }
 
-            readSampleBuffer = new float[bufferSize];
-            castBuffer = new short[bufferSize];
         }
 
         public void Dispose()
@@ -377,30 +395,58 @@ namespace Microsoft.Xna.Framework.Audio
                 return streams.Remove(stream);
         }
 
-        int readSamples;
-
-        public bool FillBuffer(OggStream stream, int bufferId, int offset = 0)
+        public int FillBuffer(OggStream stream, int bufferId)
         {
-            lock (readMutex)
+            int readSamples = 0;
+            int channels = stream.Reader.Channels;
+            int sampleRate = stream.Reader.SampleRate;
+            int loopRestarts = 0;
+            float[] readSampleBuffer = ArrayPool<float>.Shared.Rent(BufferSize);
+            short[] castBuffer = ArrayPool<short>.Shared.Rent(BufferSize);
+
+            try
             {
-                readSamples = stream.Reader.ReadSamples(readSampleBuffer, offset, BufferSize - offset);
-                CastBuffer(readSampleBuffer, castBuffer, readSamples, offset);
+                int samplesRequested = BufferSize;
+                while (readSamples < samplesRequested)
+                {
+                    int samplesReadThisPass = stream.Reader.ReadSamples(
+                        readSampleBuffer, readSamples, samplesRequested - readSamples);
+                    readSamples += samplesReadThisPass;
+                    if (readSamples >= samplesRequested || !stream.IsLooped)
+                        break;
+
+                    if ((samplesReadThisPass <= 0 && loopRestarts > 0) || loopRestarts >= MaxLoopRestartsPerBuffer)
+                        break;
+
+                    stream.Close();
+                    stream.Open();
+                    loopRestarts++;
+                }
+
+                CastBuffer(readSampleBuffer, castBuffer, readSamples);
+                if (readSamples > 0)
+                {
+                    AL.BufferData(bufferId, channels == 1 ? ALFormat.Mono16 : ALFormat.Stereo16, castBuffer,
+                        readSamples * sizeof(short), sampleRate);
+                    ALHelper.CheckError("Failed to fill buffer, readSamples = {0}, SampleRate = {1}, buffer.Length = {2}.", readSamples, sampleRate, castBuffer.Length);
+                }
             }
-            AL.BufferData(bufferId, stream.Reader.Channels == 1 ? ALFormat.Mono16 : ALFormat.Stereo16, castBuffer,
-                BufferSize * sizeof(short), stream.Reader.SampleRate);
-            ALHelper.CheckError("Failed to fill buffer, readSamples = {0}, SampleRate = {1}, buffer.Length = {2}.", readSamples, stream.Reader.SampleRate, castBuffer.Length);
-
-
-            return readSamples != BufferSize;
-        }
-        static void CastBuffer(float[] inBuffer, short[] outBuffer, int length, int offset = 0)
-        {
-            for (int i = 0; i < length; i++, offset++)
+            finally
             {
-                var temp = (int)(32767f * inBuffer[offset]);
+                ArrayPool<float>.Shared.Return(readSampleBuffer);
+                ArrayPool<short>.Shared.Return(castBuffer);
+            }
+
+            return readSamples;
+        }
+        static void CastBuffer(float[] inBuffer, short[] outBuffer, int length)
+        {
+            for (int i = 0; i < length; i++)
+            {
+                var temp = (int)(32767f * inBuffer[i]);
                 if (temp > short.MaxValue) temp = short.MaxValue;
                 else if (temp < short.MinValue) temp = short.MinValue;
-                outBuffer[offset] = (short)temp;
+                outBuffer[i] = (short)temp;
             }
         }
 
@@ -422,8 +468,6 @@ namespace Microsoft.Xna.Framework.Audio
                             if (!streams.Contains(stream))
                                 continue;
 
-                        bool finished = false;
-
                         int queued;
                         AL.GetSource(stream.alSourceId, ALGetSourcei.BuffersQueued, out queued);
                         ALHelper.CheckError("Failed to fetch queued buffers.");
@@ -431,61 +475,47 @@ namespace Microsoft.Xna.Framework.Audio
                         AL.GetSource(stream.alSourceId, ALGetSourcei.BuffersProcessed, out processed);
                         ALHelper.CheckError("Failed to fetch processed buffers.");
 
-                        if (processed == 0 && queued == stream.BufferCount) continue;
-
-                        int[] tempBuffers;
-                        if (processed > 0)
+                        if (processed > 0 || queued < stream.BufferCount)
                         {
-                            tempBuffers = AL.SourceUnqueueBuffers(stream.alSourceId, processed);
-                            ALHelper.CheckError("Failed to unqueue buffers.");
-                        }
-                        else
-                            tempBuffers = stream.alBufferIds.Skip(queued).ToArray();
-
-                        int bufferFilled = 0;
-                        for (int i = 0; i < tempBuffers.Length && !pendingFinish; i++)
-                        {
-                            finished |= FillBuffer(stream, tempBuffers[i]);
-                            bufferFilled++;
-
-                            if (finished)
+                            int[] tempBuffers;
+                            if (processed > 0)
                             {
-                                if (stream.IsLooped)
-                                {
-                                    stream.Close();
-                                    stream.Open();
-
-                                    // 12/10/2021 ARTHUR: I don't know enough about OpenAL to know if this does what I think it does, but it seems to work. The intent here is to
-                                    // fill out the remainder of this buffer with the audio from the beginning of the stream.
-                                    finished = false;
-                                    FillBuffer(stream, tempBuffers[i], readSamples);
-                                }
-                                else
-                                {
-                                    pendingFinish = true;
-                                }
+                                tempBuffers = AL.SourceUnqueueBuffers(stream.alSourceId, processed);
+                                ALHelper.CheckError("Failed to unqueue buffers.");
                             }
+                            else
+                                tempBuffers = stream.alBufferIds.Skip(queued).ToArray();
+
+                            int bufferFilled = 0;
+                            for (int i = 0; i < tempBuffers.Length && !stream.PendingFinish; i++)
+                            {
+                                int samplesFilled = FillBuffer(stream, tempBuffers[i]);
+                                if (samplesFilled < BufferSize && !stream.IsLooped)
+                                {
+                                    stream.PendingFinish = true;
+                                }
+
+                                if (samplesFilled > 0)
+                                    bufferFilled++;
+                            }
+
+                            if (bufferFilled > 0)
+                            {
+                                AL.SourceQueueBuffers(stream.alSourceId, bufferFilled, tempBuffers);
+                                ALHelper.CheckError("Failed to queue buffers.");
+                            }
+                            else if (stream.PendingFinish && queued == 0)
+                            {
+                                stream.PendingFinish = false;
+                                lock (iterationMutex)
+                                    streams.Remove(stream);
+                                if (stream.FinishedAction != null)
+                                    stream.FinishedAction.Invoke();
+                            }
+                            else if (!stream.IsLooped)
+                                continue;
                         }
 
-                        if (pendingFinish && queued == 0)
-                        {
-                            pendingFinish = false;
-                            lock (iterationMutex)
-                                streams.Remove(stream);
-                            if (stream.FinishedAction != null)
-                                stream.FinishedAction.Invoke();
-                        }
-                        else if (!finished && bufferFilled > 0) // queue only successfully filled buffers
-                        {
-                            AL.SourceQueueBuffers(stream.alSourceId, bufferFilled, tempBuffers);
-                            ALHelper.CheckError("Failed to queue buffers.");
-                        }
-                        else if (!stream.IsLooped)
-                            continue;
-                    }
-
-                    lock (stream.stopMutex)
-                    {
                         if (stream.Preparing) continue;
 
                         lock (iterationMutex)
