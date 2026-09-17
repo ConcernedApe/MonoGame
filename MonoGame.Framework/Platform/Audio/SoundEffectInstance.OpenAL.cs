@@ -109,6 +109,11 @@ namespace Microsoft.Xna.Framework.Audio
         {
             if (HasSourceId)
                 PlatformStop(true);
+
+            // Held sources cannot finish while disconnected; avoid exhausting the source pool.
+            if (!controller.IsOutputDeviceConnected)
+                return;
+
             SourceId = controller.ReserveSource();
             HasSourceId = true;
 

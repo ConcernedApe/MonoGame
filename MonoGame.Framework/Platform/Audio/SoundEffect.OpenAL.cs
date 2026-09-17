@@ -240,6 +240,24 @@ namespace Microsoft.Xna.Framework.Audio
             OpenALSoundController.EnsureInitialized();
         }
 
+        /// <summary>
+        /// Enables output switching for the initialized OpenAL sound system, if supported.
+        /// Call on the game thread before handling device-change notifications.
+        /// </summary>
+        public static bool EnableOutputDeviceSwitching()
+        {
+            return OpenALSoundController.EnableOutputDeviceSwitching();
+        }
+
+        /// <summary>
+        /// Moves sounds and music to the current default output without recreating their resources.
+        /// Call on the game thread. Returns false if switching is unavailable or the output is not ready.
+        /// </summary>
+        public static bool TryReopenDefaultOutputDevice()
+        {
+            return OpenALSoundController.TryReopenDefaultOutputDevice();
+        }
+
         internal static void PlatformShutdown()
         {
             if (ReverbEffect != 0)

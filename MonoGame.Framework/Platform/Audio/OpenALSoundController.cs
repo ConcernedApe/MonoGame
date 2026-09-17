@@ -98,6 +98,7 @@ namespace Microsoft.Xna.Framework.Audio
         private List<int> availableSourcesCollection;
         private List<int> inUseSourcesCollection;
         bool _isDisposed;
+        private bool _outputDeviceSwitchingEnabled;
         public bool SupportsIma4 { get; private set; }
         public bool SupportsAdpcm { get; private set; }
         public bool SupportsEfx { get; private set; }
@@ -313,6 +314,59 @@ namespace Microsoft.Xna.Framework.Audio
             }
         }
 
+
+        internal static bool EnableOutputDeviceSwitching()
+        {
+            if (_instance == null || _instance._isDisposed)
+                return false;
+            if (_instance._outputDeviceSwitchingEnabled)
+                return true;
+            if (!Alc.IsExtensionPresent(_instance._device, "ALC_SOFT_reopen_device"))
+                return false;
+
+            if (Alc.ReopenDevice == null)
+            {
+                IntPtr reopenAddress = Alc.GetProcAddress(_instance._device, "alcReopenDeviceSOFT");
+                if (reopenAddress == IntPtr.Zero) return false;
+                Alc.ReopenDevice = Marshal.GetDelegateForFunctionPointer<Alc.d_alcreopendevicesoft>(reopenAddress);
+            }
+
+            // Keep playing/paused sources and OGG queues intact when a device is unplugged.
+            if (AL.IsExtensionPresent("AL_SOFTX_hold_on_disconnect"))
+            {
+                int stopSourcesOnDisconnect = AL.alGetEnumValue("AL_STOP_SOURCES_ON_DISCONNECT_SOFT");
+                if (stopSourcesOnDisconnect != 0)
+                {
+                    AL.Disable(stopSourcesOnDisconnect);
+                    ALHelper.CheckError("Failed to preserve sources on audio device disconnect.");
+                }
+            }
+
+            _instance._outputDeviceSwitchingEnabled = true;
+            return true;
+        }
+
+        internal static bool TryReopenDefaultOutputDevice()
+        {
+            if (_instance == null || _instance._isDisposed || !_instance._outputDeviceSwitchingEnabled)
+                return false;
+
+            bool reopened = Alc.ReopenDevice(_instance._device, IntPtr.Zero, IntPtr.Zero);
+            // Reopen can report success even if starting the new output immediately failed.
+            bool connected = _instance.IsOutputDeviceConnected;
+            AlcError error = Alc.GetErrorForDevice(_instance._device);
+            return reopened && connected && error == AlcError.NoError;
+        }
+
+        internal bool IsOutputDeviceConnected
+        {
+            get
+            {
+                if (!_outputDeviceSwitchingEnabled) return true;
+                Alc.GetIntegerValue(_device, AlcGetInteger.Connected, 1, out int connected);
+                return connected != 0;
+            }
+        }
 
         public static OpenALSoundController Instance
         {

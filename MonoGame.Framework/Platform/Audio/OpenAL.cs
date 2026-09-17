@@ -121,6 +121,7 @@ namespace MonoGame.OpenAL
     internal enum AlcGetInteger
     {
         CaptureSamples = 0x0312,
+        Connected = 0x0313,
     }
 
     internal enum EfxFilteri
@@ -229,6 +230,8 @@ namespace MonoGame.OpenAL
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate void d_alenable(int cap);
         internal static d_alenable Enable = FuncLoader.LoadFunction<d_alenable>(NativeLibrary, "alEnable");
+
+        internal static d_alenable Disable = FuncLoader.LoadFunction<d_alenable>(NativeLibrary, "alDisable");
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate void d_albufferdata(uint bid, int format, IntPtr data, int size, int freq);
@@ -543,6 +546,10 @@ namespace MonoGame.OpenAL
         internal delegate void d_alcgetintegerv(IntPtr device, int param, int size, int[] values);
         internal static d_alcgetintegerv alcGetIntegerv = FuncLoader.LoadFunction<d_alcgetintegerv>(AL.NativeLibrary, "alcGetIntegerv");
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate void d_alcgetinteger(IntPtr device, AlcGetInteger param, int size, out int value);
+        internal static d_alcgetinteger GetIntegerValue = FuncLoader.LoadFunction<d_alcgetinteger>(AL.NativeLibrary, "alcGetIntegerv");
+
         internal static void GetInteger(IntPtr device, AlcGetInteger param, int size, int[] values)
         {
             alcGetIntegerv(device, (int)param, size, values);
@@ -567,6 +574,15 @@ namespace MonoGame.OpenAL
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate IntPtr d_alcopendevice(string device);
         internal static d_alcopendevice OpenDevice = FuncLoader.LoadFunction<d_alcopendevice>(AL.NativeLibrary, "alcOpenDevice");
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal delegate bool d_alcreopendevicesoft(IntPtr device, IntPtr deviceName, IntPtr attributes);
+        internal static d_alcreopendevicesoft ReopenDevice;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate IntPtr d_alcgetprocaddress(IntPtr device, string functionName);
+        internal static d_alcgetprocaddress GetProcAddress = FuncLoader.LoadFunction<d_alcgetprocaddress>(AL.NativeLibrary, "alcGetProcAddress");
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate IntPtr d_alccaptureopendevice(string device, uint sampleRate, int format, int sampleSize);
